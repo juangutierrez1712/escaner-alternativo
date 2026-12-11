@@ -25,7 +25,8 @@ data class PendingPage(
     val file: File,
     val quad: Quad,
     val rotation: Int = 0,
-    val filter: ScanFilter
+    val filter: ScanFilter,
+    val strength: Int = 100
 )
 
 /**
@@ -127,9 +128,11 @@ object DocumentRepository {
         doc.copy(pages = doc.pages.map { if (it.id == page.id) page.copy(revision = newRevision()) else it })
     }
 
-    suspend fun setFilterForAll(docId: String, filter: ScanFilter): ScanDocument? = mutate(docId) { doc ->
+    /** Aplica el mismo filtro e intensidad a todas las páginas. */
+    suspend fun setFilterForAll(docId: String, filter: ScanFilter, strength: Int): ScanDocument? = mutate(docId) { doc ->
         doc.copy(pages = doc.pages.map {
-            if (it.filter == filter) it else it.copy(filter = filter, revision = newRevision())
+            if (it.filter == filter && it.strength == strength) it
+            else it.copy(filter = filter, strength = strength, revision = newRevision())
         })
     }
 
@@ -204,6 +207,7 @@ object DocumentRepository {
             quad = pending.quad,
             rotation = pending.rotation,
             filter = pending.filter,
+            strength = pending.strength,
             revision = newRevision()
         )
     }
@@ -234,6 +238,7 @@ object DocumentRepository {
                         put("quad", JSONArray().apply { p.quad.points.forEach { v -> put(v.toDouble()) } })
                         put("rotation", p.rotation)
                         put("filter", p.filter.name)
+                        put("strength", p.strength)
                         put("revision", p.revision)
                     })
                 }
@@ -269,6 +274,7 @@ object DocumentRepository {
                         quad = Quad(FloatArray(8) { k -> q.getDouble(k).toFloat() }),
                         rotation = p.optInt("rotation", 0),
                         filter = ScanFilter.fromName(p.optString("filter")),
+                        strength = p.optInt("strength", 100).coerceIn(0, 100),
                         revision = p.optLong("revision", 0L)
                     )
                 }

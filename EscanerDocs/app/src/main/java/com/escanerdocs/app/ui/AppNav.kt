@@ -16,10 +16,10 @@ private object Routes {
     const val HOME = "home"
     const val CAMERA = "camera"
     const val CROP = "crop"
-    const val DOC = "doc/{docId}?export={export}"
+    const val DOC = "doc/{docId}?nuevo={nuevo}"
     const val RECROP = "recrop/{docId}/{pageId}"
 
-    fun doc(id: String, export: Boolean = false) = "doc/$id?export=$export"
+    fun doc(id: String, justScanned: Boolean = false) = "doc/$id?nuevo=$justScanned"
     fun recrop(docId: String, pageId: String) = "recrop/$docId/$pageId"
 }
 
@@ -51,8 +51,8 @@ fun AppNavHost() {
         composable(Routes.CROP) {
             CropSessionScreen(
                 onFinished = { docId ->
-                    // Vuelve al documento (o lo abre) y muestra de una vez Guardar/Compartir.
-                    nav.navigate(Routes.doc(docId, export = true)) {
+                    // Paso 2: revisar el resultado (filtro, intensidad, recorte) antes de compartir.
+                    nav.navigate(Routes.doc(docId, justScanned = true)) {
                         popUpTo(Routes.HOME)
                     }
                 },
@@ -64,14 +64,14 @@ fun AppNavHost() {
             Routes.DOC,
             arguments = listOf(
                 navArgument("docId") { type = NavType.StringType },
-                navArgument("export") { type = NavType.BoolType; defaultValue = false }
+                navArgument("nuevo") { type = NavType.BoolType; defaultValue = false }
             )
         ) { entry ->
             val docId = entry.arguments?.getString("docId") ?: return@composable
-            val export = entry.arguments?.getBoolean("export") ?: false
+            val justScanned = entry.arguments?.getBoolean("nuevo") ?: false
             DocumentScreen(
                 docId = docId,
-                openExport = export,
+                justScanned = justScanned,
                 onBack = { nav.popBackStack() },
                 onRecrop = { pageId -> nav.navigate(Routes.recrop(docId, pageId)) },
                 onAddFromCamera = { nav.navigate(Routes.CAMERA) },

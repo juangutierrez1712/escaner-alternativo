@@ -279,7 +279,7 @@ private fun CameraContent(onDone: () -> Unit, onClose: () -> Unit, onGallery: ()
                 Icon(Icons.Default.Close, contentDescription = "Cerrar", tint = Color.White)
             }
             Text(
-                "Enfoca el documento sobre un fondo que contraste",
+                "Paso 1 de 3 · Toma las fotos y toca «Listo»",
                 color = Color.White.copy(alpha = 0.85f),
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp)

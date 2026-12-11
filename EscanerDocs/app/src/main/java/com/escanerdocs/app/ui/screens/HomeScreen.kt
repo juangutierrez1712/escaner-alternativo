@@ -306,6 +306,7 @@ private fun SettingsDialog(onDismiss: () -> Unit) {
     val prefs = remember { Prefs(context) }
     var filter by remember { mutableStateOf(prefs.defaultFilter) }
     var autoDetect by remember { mutableStateOf(prefs.autoDetect) }
+    var reviewCrop by remember { mutableStateOf(prefs.reviewCropAfterScan) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -320,6 +321,23 @@ private fun SettingsDialog(onDismiss: () -> Unit) {
                 ) {
                     Text("Detectar bordes automáticamente", modifier = Modifier.weight(1f))
                     Switch(checked = autoDetect, onCheckedChange = { autoDetect = it; prefs.autoDetect = it })
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .clickable { reviewCrop = !reviewCrop; prefs.reviewCropAfterScan = reviewCrop },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Revisar el recorte de cada página al escanear")
+                        Text(
+                            "Si está apagado, la app recorta sola. Siempre puedes usar «Cortar manualmente».",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = reviewCrop, onCheckedChange = { reviewCrop = it; prefs.reviewCropAfterScan = it })
                 }
                 HorizontalDivider(Modifier.padding(vertical = 12.dp))
                 Text("Filtro inicial para páginas nuevas", style = MaterialTheme.typography.labelLarge)

@@ -15,11 +15,14 @@ import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
+import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -43,64 +46,329 @@ object DocumentProcessor {
     fun detectDocument(bitmap: Bitmap): Quad? {
         if (!EscanerApp.openCvReady) return null
         return try {
-            detectInternal(bitmap)
+            // 1) Método principal: borrar la tinta y buscar las 4 líneas rectas del borde.
+            // 2) Respaldo: contornos (útil con bordes curvos o rotos).
+            detectByLines(bitmap) ?: detectInternal(bitmap)
         } catch (t: Throwable) {
             Log.w(TAG, "Fallo en la detección", t)
             null
         }
     }
 
+
+    // ---------------------------------------------------------------------------------------
+    // Detección por líneas (v1.2)
+    //
+    // Idea: el texto, las notas y los pentagramas son trazos oscuros y finos. Un "cierre"
+    // morfológico los borra y deja solo las zonas de papel; así, los bordes que quedan son
+    // casi exclusivamente los contornos de las hojas, incluso sobre otras hojas impresas.
+    // Luego se buscan líneas rectas largas (Hough) y se prueban combinaciones de 2 líneas
+    // horizontales + 2 verticales; gana el cuadrilátero con el borde más continuo y mayor área.
+    // ---------------------------------------------------------------------------------------
+
+    /** Línea en forma normal: nx·x + ny·y = rho. */
+    private class Line(val nx: Double, val ny: Double, val rho: Double, var length: Double, val horizontal: Boolean)
+
+    private class EdgeImage(val data: ByteArray, val w: Int, val h: Int) {
+        fun on(x: Int, y: Int) = data[y * w + x].toInt() != 0
+    }
+
+    private fun detectByLines(bitmap: Bitmap): Quad? {
+        val rgba = Mat()
+        Utils.bitmapToMat(ensureArgb(bitmap), rgba)
+        val scale = min(1.0, 640.0 / max(rgba.cols(), rgba.rows()))
+        val small = Mat()
+        Imgproc.resize(rgba, small, Size(rgba.cols() * scale, rgba.rows() * scale), 0.0, 0.0, Imgproc.INTER_AREA)
+        rgba.release()
+        val w = small.cols()
+        val h = small.rows()
+
+        // 1. Mapa de bordes sin tinta, en los tres canales Lab (brillo y color).
+        val rgb = Mat()
+        Imgproc.cvtColor(small, rgb, Imgproc.COLOR_RGBA2RGB)
+        small.release()
+        val lab = Mat()
+        Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
+        rgb.release()
+        val planes = ArrayList<Mat>()
+        Core.split(lab, planes)
+        lab.release()
+
+        var k = max(7, max(w, h) / 55)
+        if (k % 2 == 0) k += 1
+        val closeK = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(k.toDouble(), k.toDouble()))
+        val edges = Mat.zeros(h, w, CvType.CV_8UC1)
+        val tmp = Mat()
+        planes.forEachIndexed { i, ch ->
+            Imgproc.morphologyEx(ch, ch, Imgproc.MORPH_CLOSE, closeK)
+            Imgproc.medianBlur(ch, ch, 5)
+            if (i == 0) Imgproc.Canny(ch, tmp, 12.0, 36.0) else Imgproc.Canny(ch, tmp, 6.0, 18.0)
+            Core.bitwise_or(edges, tmp, edges)
+            ch.release()
+        }
+        tmp.release(); closeK.release()
+
+        // 2. Líneas rectas largas.
+        val houghMat = Mat()
+        Imgproc.HoughLinesP(edges, houghMat, 1.0, Math.PI / 180, 30, (0.12 * min(w, h)), 12.0)
+        val raw = ArrayList<Line>()
+        for (r in 0 until houghMat.rows()) {
+            val v = houghMat.get(r, 0) ?: continue
+            if (v.size < 4) continue
+            val dx = v[2] - v[0]
+            val dy = v[3] - v[1]
+            val len = hypot(dx, dy)
+            if (len < 1) continue
+            var nx = -dy / len
+            var ny = dx / len
+            var rho = nx * v[0] + ny * v[1]
+            if (rho < 0) { nx = -nx; ny = -ny; rho = -rho }
+            raw.add(Line(nx, ny, rho, len, abs(dx) >= abs(dy)))
+        }
+        houghMat.release()
+
+        // Une segmentos de la misma recta.
+        raw.sortByDescending { it.length }
+        val merged = ArrayList<Line>()
+        val cos3 = kotlin.math.cos(Math.toRadians(3.0))
+        for (l in raw) {
+            val same = merged.firstOrNull { m ->
+                abs(l.nx * m.nx + l.ny * m.ny) > cos3 && abs(l.rho - m.rho) < 8
+            }
+            if (same != null) same.length += l.length else merged.add(l)
+        }
+        merged.sortByDescending { it.length }
+        val hor = merged.filter { it.horizontal }.take(14)
+        val ver = merged.filter { !it.horizontal }.take(14)
+        if (hor.size < 2 || ver.size < 2) {
+            edges.release()
+            return null
+        }
+
+        // Mapas para medir qué tanto borde hay sobre cada lado.
+        val wide = Mat()
+        Imgproc.dilate(edges, wide, Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(7.0, 7.0)))
+        val thin = Mat()
+        Imgproc.dilate(edges, thin, Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0)))
+        edges.release()
+        val wideImg = toEdgeImage(wide); wide.release()
+        val thinImg = toEdgeImage(thin); thin.release()
+
+        // 3. Combinaciones de 2 horizontales + 2 verticales.
+        var best: Array<Point>? = null
+        var bestScore = 0.0
+        for (a in 0 until hor.size) for (b in a + 1 until hor.size) {
+            for (c in 0 until ver.size) for (d in c + 1 until ver.size) {
+                val p1 = intersect(hor[a], ver[c]) ?: continue
+                val p2 = intersect(hor[a], ver[d]) ?: continue
+                val p3 = intersect(hor[b], ver[d]) ?: continue
+                val p4 = intersect(hor[b], ver[c]) ?: continue
+                val quad = orderPoints(arrayOf(p1, p2, p3, p4))
+                val sc = scoreLineQuad(quad, wideImg)
+                if (sc > bestScore) {
+                    bestScore = sc; best = quad
+                }
+            }
+        }
+        val found = best ?: return null
+
+        // 4. Ajuste fino de cada esquina sobre el borde exacto.
+        val refined = refineCorners(found, thinImg)
+        val values = FloatArray(8)
+        for (i in 0 until 4) {
+            values[i * 2] = (refined[i].x / w).toFloat().coerceIn(0f, 1f)
+            values[i * 2 + 1] = (refined[i].y / h).toFloat().coerceIn(0f, 1f)
+        }
+        return Quad(values)
+    }
+
+    private fun toEdgeImage(m: Mat): EdgeImage {
+        val bytes = ByteArray(m.cols() * m.rows())
+        m.get(0, 0, bytes)
+        return EdgeImage(bytes, m.cols(), m.rows())
+    }
+
+    private fun intersect(a: Line, b: Line): Point? {
+        val det = a.nx * b.ny - a.ny * b.nx
+        if (abs(det) < 1e-6) return null
+        val x = (a.rho * b.ny - a.ny * b.rho) / det
+        val y = (a.nx * b.rho - a.rho * b.nx) / det
+        return Point(x, y)
+    }
+
+    /** Fracción de puntos del segmento que caen sobre un borde (0 a 1). */
+    private fun edgeSupport(img: EdgeImage, p: Point, q: Point): Double {
+        val n = max(8, (hypot(q.x - p.x, q.y - p.y) / 3).toInt())
+        var inside = 0
+        var hits = 0
+        for (i in 0 until n) {
+            val t = 0.04 + 0.92 * i / (n - 1)
+            val x = (p.x + (q.x - p.x) * t).toInt()
+            val y = (p.y + (q.y - p.y) * t).toInt()
+            if (x < 0 || y < 0 || x >= img.w || y >= img.h) continue
+            inside++
+            if (img.on(x, y)) hits++
+        }
+        if (inside < n * 0.6) return 0.0
+        return hits.toDouble() / inside
+    }
+
+    private fun scoreLineQuad(q: Array<Point>, img: EdgeImage): Double {
+        val w = img.w.toDouble()
+        val h = img.h.toDouble()
+        for (p in q) {
+            if (p.x < -0.03 * w || p.x > 1.03 * w || p.y < -0.03 * h || p.y > 1.03 * h) return 0.0
+        }
+        val asInt = MatOfPoint(*q)
+        val convex = Imgproc.isContourConvex(asInt)
+        val area = abs(Imgproc.contourArea(asInt))
+        asInt.release()
+        if (!convex) return 0.0
+        val ratio = area / (w * h)
+        if (ratio < 0.08 || ratio > 0.97) return 0.0
+        for (i in 0 until 4) {
+            val angle = angleDeg(q[(i + 3) % 4], q[i], q[(i + 1) % 4])
+            if (angle < 55 || angle > 125) return 0.0
+        }
+        var sum = 0.0
+        var minS = 1.0
+        for (i in 0 until 4) {
+            val sp = edgeSupport(img, q[i], q[(i + 1) % 4])
+            if (sp < 0.35) return 0.0
+            sum += sp
+            minS = min(minS, sp)
+        }
+        val mean = sum / 4
+        return mean * mean * minS * kotlin.math.sqrt(ratio)
+    }
+
+    /** Mueve cada esquina unos píxeles mientras eso aumente el borde que cubren los lados. */
+    private fun refineCorners(start: Array<Point>, img: EdgeImage): Array<Point> {
+        var q = Array(4) { Point(start[it].x, start[it].y) }
+        fun total(c: Array<Point>): Double {
+            var t = 0.0
+            for (i in 0 until 4) t += edgeSupport(img, c[i], c[(i + 1) % 4])
+            return t
+        }
+        var current = total(q)
+        val moves = arrayOf(intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1))
+        for (step in intArrayOf(4, 2, 1)) {
+            var improved = true
+            var guard = 0
+            while (improved && guard < 200) {
+                improved = false
+                guard++
+                for (i in 0 until 4) {
+                    for (mv in moves) {
+                        val candidate = Array(4) { Point(q[it].x, q[it].y) }
+                        candidate[i] = Point(q[i].x + mv[0] * step, q[i].y + mv[1] * step)
+                        val v = total(candidate)
+                        if (v > current + 1e-6) {
+                            q = candidate; current = v; improved = true
+                        }
+                    }
+                }
+            }
+        }
+        return q
+    }
+
+    /** Cuadrilátero candidato con su puntaje (más grande y más rectangular = mejor). */
+    private class Candidate(val pts: Array<Point>, val score: Double)
+
+    /**
+     * Detección robusta: prueba varios "mapas de bordes" (gris, cada canal de color,
+     * saturación, umbrales automáticos) y se queda con el cuadrilátero más grande y más
+     * parecido a una hoja. Así funciona con hojas sobre mesas de madera, telas, fondos claros, etc.
+     */
     private fun detectInternal(bitmap: Bitmap): Quad? {
         val rgba = Mat()
         Utils.bitmapToMat(ensureArgb(bitmap), rgba)
 
-        val workSide = 600.0
+        val workSide = 800.0
         val scale = min(1.0, workSide / max(rgba.cols(), rgba.rows()))
         val small = Mat()
         Imgproc.resize(rgba, small, Size(rgba.cols() * scale, rgba.rows() * scale), 0.0, 0.0, Imgproc.INTER_AREA)
         rgba.release()
 
-        val gray = Mat()
-        Imgproc.cvtColor(small, gray, Imgproc.COLOR_RGBA2GRAY)
-        Imgproc.GaussianBlur(gray, gray, Size(5.0, 5.0), 0.0)
-
-        val w = small.cols().toDouble()
-        val h = small.rows().toDouble()
+        val rgb = Mat()
+        Imgproc.cvtColor(small, rgb, Imgproc.COLOR_RGBA2RGB)
         small.release()
-        val imageArea = w * h
+        Imgproc.GaussianBlur(rgb, rgb, Size(5.0, 5.0), 0.0)
 
-        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
+        val w = rgb.cols().toDouble()
+        val h = rgb.rows().toDouble()
 
-        // Varias estrategias: bordes con distintos umbrales y umbral de Otsu.
-        val strategies: List<(Mat) -> Mat> = listOf(
-            { g -> canny(g, 30.0, 90.0, kernel) },
-            { g -> canny(g, 60.0, 180.0, kernel) },
-            { g -> canny(g, 10.0, 50.0, kernel) },
-            { g ->
+        val gray = Mat()
+        Imgproc.cvtColor(rgb, gray, Imgproc.COLOR_RGB2GRAY)
+        val hsv = Mat()
+        Imgproc.cvtColor(rgb, hsv, Imgproc.COLOR_RGB2HSV)
+        val hsvPlanes = ArrayList<Mat>()
+        Core.split(hsv, hsvPlanes)
+        hsv.release()
+        val saturation = hsvPlanes[1]
+        hsvPlanes[0].release(); hsvPlanes[2].release()
+        val rgbPlanes = ArrayList<Mat>()
+        Core.split(rgb, rgbPlanes)
+        rgb.release()
+
+        val dilateK = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+        val closeK = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(9.0, 9.0))
+
+        fun finishEdges(edges: Mat): Mat {
+            Imgproc.dilate(edges, edges, dilateK)
+            Imgproc.morphologyEx(edges, edges, Imgproc.MORPH_CLOSE, closeK)
+            return edges
+        }
+
+        // Umbrales automáticos según el brillo medio de la foto.
+        val mean = Core.mean(gray).`val`[0]
+        val autoLow = (0.66 * mean).coerceIn(10.0, 120.0)
+        val autoHigh = (1.33 * mean).coerceIn(40.0, 250.0)
+
+        val edgeMaps: List<() -> Mat> = listOf(
+            { finishEdges(Mat().also { Imgproc.Canny(gray, it, autoLow, autoHigh) }) },
+            {
+                // Bordes en cada canal de color + saturación (la hoja es blanca/poco saturada).
+                val acc = Mat.zeros(gray.size(), CvType.CV_8UC1)
+                val tmp = Mat()
+                for (plane in rgbPlanes + saturation) {
+                    Imgproc.Canny(plane, tmp, 40.0, 120.0)
+                    Core.bitwise_or(acc, tmp, acc)
+                }
+                tmp.release()
+                finishEdges(acc)
+            },
+            { finishEdges(Mat().also { Imgproc.Canny(gray, it, 20.0, 60.0) }) },
+            {
+                // Hoja clara sobre fondo más oscuro.
                 val bin = Mat()
-                Imgproc.threshold(g, bin, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
-                Imgproc.morphologyEx(bin, bin, Imgproc.MORPH_CLOSE, kernel)
+                Imgproc.threshold(gray, bin, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+                Imgproc.morphologyEx(bin, bin, Imgproc.MORPH_CLOSE, closeK)
+                bin
+            },
+            {
+                // Hoja poco saturada sobre fondo de color (madera, tela...).
+                val bin = Mat()
+                Imgproc.threshold(saturation, bin, 0.0, 255.0, Imgproc.THRESH_BINARY_INV + Imgproc.THRESH_OTSU)
+                Imgproc.morphologyEx(bin, bin, Imgproc.MORPH_CLOSE, closeK)
                 bin
             }
         )
 
-        var best: Array<Point>? = null
-        var bestArea = 0.0
-        for (strategy in strategies) {
-            val edges = strategy(gray)
-            val found = findBestQuad(edges, imageArea)
+        var best: Candidate? = null
+        for (makeEdges in edgeMaps) {
+            val edges = makeEdges()
+            val c = findBestQuad(edges, w, h)
             edges.release()
-            if (found != null && found.second > bestArea) {
-                best = found.first
-                bestArea = found.second
-            }
-            // Si ya encontramos algo grande, no hace falta seguir.
-            if (bestArea > imageArea * 0.5) break
+            if (c != null && (best == null || c.score > best.score)) best = c
         }
-        gray.release()
-        kernel.release()
 
-        val pts = best ?: return null
+        gray.release(); saturation.release()
+        rgbPlanes.forEach { it.release() }
+        dilateK.release(); closeK.release()
+
+        val pts = best?.pts ?: return null
         val ordered = orderPoints(pts)
         val values = FloatArray(8)
         for (i in 0 until 4) {
@@ -110,63 +378,95 @@ object DocumentProcessor {
         return Quad(values)
     }
 
-    private fun canny(gray: Mat, low: Double, high: Double, kernel: Mat): Mat {
-        val edges = Mat()
-        Imgproc.Canny(gray, edges, low, high)
-        Imgproc.dilate(edges, edges, kernel)
-        return edges
-    }
-
-    /** Busca el cuadrilátero convexo más grande. Devuelve sus puntos y su área. */
-    private fun findBestQuad(binary: Mat, imageArea: Double): Pair<Array<Point>, Double>? {
+    /** Busca, entre los contornos grandes, el mejor cuadrilátero con forma de hoja. */
+    private fun findBestQuad(binary: Mat, w: Double, h: Double): Candidate? {
+        val imageArea = w * h
         val contours = ArrayList<MatOfPoint>()
         val hierarchy = Mat()
         Imgproc.findContours(binary, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
         hierarchy.release()
 
-        val sorted = contours.sortedByDescending { Imgproc.contourArea(it) }.take(12)
-        var result: Pair<Array<Point>, Double>? = null
+        val sorted = contours
+            .map { it to Imgproc.contourArea(it) }
+            .filter { it.second >= imageArea * 0.10 }
+            .sortedByDescending { it.second }
+            .take(15)
 
-        for (contour in sorted) {
-            val area = Imgproc.contourArea(contour)
-            if (area < imageArea * 0.12) break
+        var best: Candidate? = null
+        for ((contour, _) in sorted) {
+            val raw = contour.toArray()
+            // Se prueba el contorno tal cual y su envolvente convexa (tapa bordes rotos o dedos).
+            val hullIdx = MatOfInt()
+            Imgproc.convexHull(contour, hullIdx)
+            val hullPts = hullIdx.toArray().map { raw[it] }.toTypedArray()
+            hullIdx.release()
 
-            val curve = MatOfPoint2f(*contour.toArray())
-            val peri = Imgproc.arcLength(curve, true)
-            var quadPts: Array<Point>? = null
-
-            for (factor in doubleArrayOf(0.02, 0.03, 0.05)) {
-                val approx = MatOfPoint2f()
-                Imgproc.approxPolyDP(curve, approx, factor * peri, true)
-                if (approx.total() == 4L) {
-                    val asInt = MatOfPoint(*approx.toArray())
-                    val convex = Imgproc.isContourConvex(asInt)
-                    asInt.release()
-                    if (convex) {
-                        quadPts = approx.toArray()
-                        approx.release()
+            for (shape in listOf(raw, hullPts)) {
+                if (shape.size < 4) continue
+                val curve = MatOfPoint2f(*shape)
+                val peri = Imgproc.arcLength(curve, true)
+                for (factor in doubleArrayOf(0.015, 0.02, 0.03, 0.045, 0.06)) {
+                    val approx = MatOfPoint2f()
+                    Imgproc.approxPolyDP(curve, approx, factor * peri, true)
+                    val pts = approx.toArray()
+                    approx.release()
+                    if (pts.size == 4) {
+                        val score = scoreQuad(pts, w, h)
+                        if (score > 0 && (best == null || score > best.score)) best = Candidate(pts, score)
                         break
                     }
                 }
-                approx.release()
-            }
-
-            // Si el contorno es grande pero no tiene 4 lados claros, usamos su rectángulo mínimo.
-            if (quadPts == null && area > imageArea * 0.25) {
-                val rect = Imgproc.minAreaRect(curve)
-                val boxPts = arrayOfNulls<Point>(4)
-                rect.points(boxPts)
-                quadPts = boxPts.filterNotNull().toTypedArray().takeIf { it.size == 4 }
-            }
-            curve.release()
-
-            if (quadPts != null) {
-                result = quadPts to area
-                break
+                curve.release()
             }
         }
         contours.forEach { it.release() }
-        return result
+        return best
+    }
+
+    /** Puntaje del cuadrilátero; 0 si no parece una hoja. */
+    private fun scoreQuad(pts: Array<Point>, w: Double, h: Double): Double {
+        val asInt = MatOfPoint(*pts)
+        val convex = Imgproc.isContourConvex(asInt)
+        val area = abs(Imgproc.contourArea(asInt))
+        asInt.release()
+        if (!convex) return 0.0
+
+        val ratio = area / (w * h)
+        // Muy pequeño: probablemente no es la hoja. Casi toda la foto: es el marco, no la hoja.
+        if (ratio < 0.10 || ratio > 0.985) return 0.0
+
+        val o = orderPoints(pts)
+        // Ángulos internos razonables (la perspectiva los deforma, pero no tanto).
+        var anglePenalty = 0.0
+        for (i in 0 until 4) {
+            val a = o[(i + 3) % 4]
+            val b = o[i]
+            val c = o[(i + 1) % 4]
+            val angle = angleDeg(a, b, c)
+            if (angle < 40 || angle > 140) return 0.0
+            anglePenalty += abs(angle - 90) / 90.0
+        }
+        // Lados opuestos de longitudes parecidas.
+        val top = dist(o[0], o[1]); val bottom = dist(o[3], o[2])
+        val left = dist(o[0], o[3]); val right = dist(o[1], o[2])
+        if (min(top, bottom) / max(top, bottom) < 0.45) return 0.0
+        if (min(left, right) / max(left, right) < 0.45) return 0.0
+
+        // Penaliza cuadriláteros cuyos 4 lados están pegados al borde de la foto.
+        val margin = 0.01 * max(w, h)
+        val onBorder = o.count { it.x < margin || it.y < margin || it.x > w - margin || it.y > h - margin }
+        val borderFactor = if (onBorder == 4) 0.6 else 1.0
+
+        return ratio * (1.0 - 0.5 * anglePenalty / 4.0) * borderFactor
+    }
+
+    private fun angleDeg(a: Point, b: Point, c: Point): Double {
+        val v1x = a.x - b.x; val v1y = a.y - b.y
+        val v2x = c.x - b.x; val v2y = c.y - b.y
+        val dot = v1x * v2x + v1y * v2y
+        val den = hypot(v1x, v1y) * hypot(v2x, v2y)
+        if (den == 0.0) return 0.0
+        return Math.toDegrees(acos((dot / den).coerceIn(-1.0, 1.0)))
     }
 
     /** Ordena: arriba-izq, arriba-der, abajo-der, abajo-izq. */
@@ -186,7 +486,7 @@ object DocumentProcessor {
         val cropped = if (page.quad.isFullImage) original else warp(original, page.quad)
         val rotated = ImageUtils.rotate(cropped, page.rotation)
         if (rotated !== cropped && cropped !== original) cropped.recycle()
-        val filtered = applyFilter(rotated, page.filter)
+        val filtered = applyFilter(rotated, page.filter, page.strength)
         if (filtered !== rotated && rotated !== original) rotated.recycle()
         return filtered
     }
@@ -246,20 +546,27 @@ object DocumentProcessor {
     // Filtros
     // ---------------------------------------------------------------------------------------
 
-    fun applyFilter(src: Bitmap, filter: ScanFilter): Bitmap {
-        if (filter == ScanFilter.ORIGINAL) return src
-        if (!EscanerApp.openCvReady) return applyFilterFallback(src, filter)
+    /**
+     * Aplica el filtro con una intensidad de 0 a 100 %.
+     * Con menos de 100 % se mezcla el resultado con la imagen de base:
+     *  - Blanco y negro: se mezcla con la versión en grises limpia (texto menos "quemado").
+     *  - Los demás: se mezcla con la foto original.
+     */
+    fun applyFilter(src: Bitmap, filter: ScanFilter, strength: Int = 100): Bitmap {
+        if (filter == ScanFilter.ORIGINAL || strength <= 0) return src
+        if (!EscanerApp.openCvReady) return applyFilterFallback(src, filter, strength)
         return try {
-            applyFilterCv(src, filter)
+            applyFilterCv(src, filter, strength)
         } catch (t: Throwable) {
             Log.w(TAG, "Filtro con OpenCV falló", t)
-            applyFilterFallback(src, filter)
+            applyFilterFallback(src, filter, strength)
         }
     }
 
-    private fun applyFilterCv(src: Bitmap, filter: ScanFilter): Bitmap {
+    private fun applyFilterCv(src: Bitmap, filter: ScanFilter, strength: Int): Bitmap {
         val rgba = Mat()
         Utils.bitmapToMat(ensureArgb(src), rgba)
+        var blendBase: Mat? = null
         val result: Mat = when (filter) {
             ScanFilter.ENHANCED -> {
                 val rgb = Mat()
@@ -305,6 +612,9 @@ object DocumentProcessor {
                 )
                 val out = Mat()
                 Imgproc.cvtColor(bw, out, Imgproc.COLOR_GRAY2RGBA)
+                if (strength < 100) {
+                    blendBase = Mat().also { Imgproc.cvtColor(cleaned, it, Imgproc.COLOR_GRAY2RGBA) }
+                }
                 gray.release(); cleaned.release(); bw.release()
                 out
             }
@@ -315,9 +625,14 @@ object DocumentProcessor {
             }
             ScanFilter.ORIGINAL -> rgba.clone()
         }
+        val s = strength.coerceIn(0, 100) / 100.0
+        if (s < 0.999) {
+            val base = blendBase ?: rgba
+            Core.addWeighted(result, s, base, 1.0 - s, 0.0, result)
+        }
         val bmp = Bitmap.createBitmap(result.cols(), result.rows(), Bitmap.Config.ARGB_8888)
         Utils.matToBitmap(result, bmp)
-        rgba.release(); result.release()
+        rgba.release(); result.release(); blendBase?.release()
         return bmp
     }
 
@@ -342,7 +657,7 @@ object DocumentProcessor {
     }
 
     /** Filtros básicos sin OpenCV (por si la librería nativa no carga). */
-    private fun applyFilterFallback(src: Bitmap, filter: ScanFilter): Bitmap {
+    private fun applyFilterFallback(src: Bitmap, filter: ScanFilter, strength: Int): Bitmap {
         val cm = ColorMatrix()
         when (filter) {
             ScanFilter.GRAYSCALE -> cm.setSaturation(0f)
@@ -372,8 +687,13 @@ object DocumentProcessor {
             ScanFilter.ORIGINAL -> return src
         }
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val paint = Paint().apply { colorFilter = ColorMatrixColorFilter(cm) }
-        Canvas(out).drawBitmap(src, 0f, 0f, paint)
+        val canvas = Canvas(out)
+        canvas.drawBitmap(src, 0f, 0f, null)
+        val paint = Paint().apply {
+            colorFilter = ColorMatrixColorFilter(cm)
+            alpha = (strength.coerceIn(0, 100) * 255 / 100)
+        }
+        canvas.drawBitmap(src, 0f, 0f, paint)
         return out
     }
 

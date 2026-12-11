@@ -58,6 +58,8 @@ data class ScanPage(
     /** Rotación en grados, múltiplo de 90. */
     val rotation: Int = 0,
     val filter: ScanFilter = ScanFilter.ENHANCED,
+    /** Intensidad del filtro, de 0 a 100 %. */
+    val strength: Int = 100,
     /** Cambia cada vez que se editan los parámetros, para invalidar la caché de imágenes. */
     val revision: Long = System.currentTimeMillis()
 )

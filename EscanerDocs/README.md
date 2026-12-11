@@ -9,13 +9,22 @@ recorte, filtros, PDF y lectura de texto) ocurre dentro del teléfono.
 - Cámara en modo lote: tomas varias fotos seguidas y luego las recortas todas.
 - Flash: apagado, automático, encendido y linterna.
 - Importar varias fotos a la vez desde la galería del teléfono.
-- Detección automática de los bordes del documento (OpenCV).
-- Recorte manual con 4 esquinas que se arrastran y una lupa para precisión.
+- Recorte automático: después de tomar o importar la foto, la app encuentra los bordes de
+  la hoja y la recorta sola, sin tocar las esquinas. Funciona también con la hoja sobre
+  otras hojas impresas: primero "borra" la tinta (texto, notas, pentagramas) y luego busca
+  las 4 líneas rectas del borde con el contorno más continuo.
+- Flujo en 3 pasos: 1) tomar las fotos, 2) revisar el resultado (filtro, intensidad,
+  cortar manualmente), 3) elegir formato y compartir.
+- Botón «Cortar manualmente» (4 esquinas que se arrastran, con lupa) por si el recorte
+  automático no queda bien. En Ajustes se puede activar revisar el recorte de cada página
+  al escanear.
 - Corrección de perspectiva: el documento queda derecho aunque la foto esté inclinada.
 
 **Editar**
 - Filtros por página: Original, Mejorado (quita sombras y aclara el fondo), Grises,
-  Blanco y negro, Aclarar. Botón para aplicar el filtro a todas las páginas.
+  Blanco y negro, Aclarar. Barra de intensidad (0–100 %) por página: en Blanco y negro,
+  bajarla suaviza el texto mezclándolo con una versión en grises.
+  Botón para aplicar el filtro y la intensidad a todas las páginas.
 - Rotar, volver a recortar, reordenar y borrar páginas.
 - Agregar páginas a un documento existente (cámara o galería).
 - Texto (OCR): extrae el texto de la página para copiarlo o compartirlo.
@@ -35,7 +44,7 @@ recorte, filtros, PDF y lectura de texto) ocurre dentro del teléfono.
 
 **Organizar**
 - Lista de documentos con miniatura, búsqueda por nombre, renombrar, duplicar y eliminar.
-- Ajustes: filtro inicial y detección automática.
+- Ajustes: filtro inicial, detección automática y revisar el recorte al escanear.
 - Tema claro y oscuro automático.
 
 **Privacidad**: el permiso de internet se elimina del manifiesto, así que la app no puede

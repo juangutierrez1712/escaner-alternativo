@@ -39,4 +39,9 @@ class Prefs(context: Context) {
     var pdfAlsoImages: Boolean
         get() = sp.getBoolean("pdf_also_images", false)
         set(v) = sp.edit().putBoolean("pdf_also_images", v).apply()
+
+    /** true: después de escanear se muestra la pantalla de recorte para revisar cada página. */
+    var reviewCropAfterScan: Boolean
+        get() = sp.getBoolean("review_crop", false)
+        set(v) = sp.edit().putBoolean("review_crop", v).apply()
 }

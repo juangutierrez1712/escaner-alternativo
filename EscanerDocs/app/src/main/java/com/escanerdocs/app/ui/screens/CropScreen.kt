@@ -76,13 +76,81 @@ fun CropSessionScreen(onFinished: (docId: String) -> Unit, onCancel: () -> Unit)
     var index by rememberSaveable { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
+    // Evita que, al vaciar la sesión tras crear el documento, se interprete como "cancelar".
+    var finished by remember { mutableStateOf(false) }
 
-    BackHandler { confirmExit = true }
+    BackHandler { if (!finished) confirmExit = true }
 
     if (items.isEmpty()) {
-        LaunchedEffect(Unit) { onCancel() }
+        if (!finished) LaunchedEffect(Unit) { onCancel() }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color(0xFF15181A))
+        )
         return
     }
+    // Recorta todas las páginas: las que ya revisó el usuario usan su recorte,
+    // las demás se detectan automáticamente. Si no se detecta la hoja, se deja la foto completa.
+    fun finish() {
+        if (busy) return
+        scope.launch {
+            busy = true
+            try {
+                val results = withContext(Dispatchers.Default) {
+                    items.toList().map { entry ->
+                        var detectedOk = true
+                        val quad = entry.quad ?: if (!prefs.autoDetect) Quad.FULL else run {
+                            val small = ImageUtils.decodeFile(entry.file, 1200)
+                            val q = small?.let { b -> DocumentProcessor.detectDocument(b) }
+                            small?.recycle()
+                            if (q == null) detectedOk = false
+                            q ?: Quad.FULL
+                        }
+                        PendingPage(entry.file, quad, entry.rotation, prefs.defaultFilter) to detectedOk
+                    }
+                }
+                val pending = results.map { it.first }
+                val failed = results.count { !it.second }
+                val target = ScanSession.targetDocId
+                val docId = if (target != null && DocumentRepository.get(target) != null) {
+                    DocumentRepository.addPages(target, pending)
+                    target
+                } else {
+                    DocumentRepository.createDocument(pending).id
+                }
+                finished = true
+                ScanSession.finishWithoutDeleting()
+                if (failed > 0) {
+                    val msg = if (failed == 1) "En 1 página no se encontró el borde de la hoja"
+                    else "En $failed páginas no se encontró el borde de la hoja"
+                    Toast.makeText(context, "$msg. Usa «Cortar manualmente» para ajustarla.", Toast.LENGTH_LONG).show()
+                }
+                onFinished(docId)
+            } catch (e: Exception) {
+                busy = false
+                Toast.makeText(context, "No se pudo crear el documento: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // Modo automático (por defecto): no se muestra la pantalla de recorte.
+    val autoMode = remember { !prefs.reviewCropAfterScan }
+    if (autoMode) {
+        LaunchedEffect(Unit) { finish() }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color(0xFF15181A))
+        ) {
+            BusyOverlay(
+                if (items.size == 1) "Detectando bordes y recortando…"
+                else "Detectando bordes y recortando ${items.size} páginas…"
+            )
+        }
+        return
+    }
+
     val idx = index.coerceIn(0, items.lastIndex)
     val item = items[idx]
 
@@ -99,37 +167,6 @@ fun CropSessionScreen(onFinished: (docId: String) -> Unit, onCancel: () -> Unit)
         } else null
         val i = items.indexOfFirst { it.file == item.file }
         if (i >= 0 && items[i].quad == null) items[i] = items[i].copy(quad = detected ?: Quad.inset())
-    }
-
-    fun finish() {
-        scope.launch {
-            busy = true
-            try {
-                val pending = withContext(Dispatchers.Default) {
-                    items.toList().map { entry ->
-                        val quad = entry.quad ?: run {
-                            val small = ImageUtils.decodeFile(entry.file, 1000)
-                            val q = small?.let { b -> DocumentProcessor.detectDocument(b) }
-                            small?.recycle()
-                            q ?: Quad.inset()
-                        }
-                        PendingPage(entry.file, quad, entry.rotation, prefs.defaultFilter)
-                    }
-                }
-                val target = ScanSession.targetDocId
-                val docId = if (target != null && DocumentRepository.get(target) != null) {
-                    DocumentRepository.addPages(target, pending)
-                    target
-                } else {
-                    DocumentRepository.createDocument(pending).id
-                }
-                ScanSession.finishWithoutDeleting()
-                onFinished(docId)
-            } catch (e: Exception) {
-                busy = false
-                Toast.makeText(context, "No se pudo crear el documento: ${e.message}", Toast.LENGTH_LONG).show()
-            }
-        }
     }
 
     val isLast = idx == items.lastIndex
@@ -215,7 +252,7 @@ fun RecropScreen(docId: String, pageId: String, onDone: () -> Unit) {
     }
 
     CropScaffold(
-        title = "Ajustar recorte",
+        title = "Cortar manualmente",
         navIcon = Icons.AutoMirrored.Filled.ArrowBack,
         onNav = onDone,
         topAction = null,

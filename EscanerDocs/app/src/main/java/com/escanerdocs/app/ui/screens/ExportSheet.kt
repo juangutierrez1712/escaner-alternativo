@@ -76,7 +76,7 @@ import java.io.File
 /** Hoja inferior para elegir formato, guardar en el teléfono o compartir. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ExportSheet(doc: ScanDocument, onDismiss: () -> Unit) {
+fun ExportSheet(doc: ScanDocument, stepLabel: String? = null, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember { Prefs(context) }
     val scope = rememberCoroutineScope()
@@ -197,6 +197,13 @@ fun ExportSheet(doc: ScanDocument, onDismiss: () -> Unit) {
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp)
             ) {
+                if (stepLabel != null) {
+                    Text(
+                        stepLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 Text(doc.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 Text(
                     "${doc.pages.size} ${if (doc.pages.size == 1) "página" else "páginas"}",

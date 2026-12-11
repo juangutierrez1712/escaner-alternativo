@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.Delete
@@ -51,6 +52,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -59,6 +61,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -75,6 +78,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -89,12 +93,13 @@ import com.escanerdocs.app.ui.components.RenameDialog
 import com.escanerdocs.app.ui.components.rememberGalleryImporter
 import com.escanerdocs.app.util.Exporter
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DocumentScreen(
     docId: String,
-    openExport: Boolean,
+    justScanned: Boolean,
     onBack: () -> Unit,
     onRecrop: (pageId: String) -> Unit,
     onAddFromCamera: () -> Unit,
@@ -115,8 +120,9 @@ fun DocumentScreen(
     val currentIndex = pagerState.currentPage.coerceIn(0, doc.pages.lastIndex)
     val page = doc.pages[currentIndex]
 
-    // La hoja de exportar se abre sola justo después de terminar un escaneo.
-    var showExport by rememberSaveable { mutableStateOf(openExport) }
+    var showExport by rememberSaveable { mutableStateOf(false) }
+    // Después de un escaneo se muestran los pasos: 2 = revisar, 3 = guardar/compartir.
+    var showStepHint by rememberSaveable { mutableStateOf(justScanned) }
     var showMenu by remember { mutableStateOf(false) }
     var showAddMenu by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
@@ -224,10 +230,44 @@ fun DocumentScreen(
                         if (doc.pages.size > 1) {
                             TextButton(onClick = {
                                 scope.launch {
-                                    DocumentRepository.setFilterForAll(docId, page.filter)
-                                    Toast.makeText(context, "Filtro aplicado a todas las páginas", Toast.LENGTH_SHORT).show()
+                                    DocumentRepository.setFilterForAll(docId, page.filter, page.strength)
+                                    Toast.makeText(context, "Filtro e intensidad aplicados a todas las páginas", Toast.LENGTH_SHORT).show()
                                 }
                             }) { Text("Aplicar a todas") }
+                        }
+                    }
+                    // Intensidad del filtro (0–100 %). Se aplica al soltar la barra.
+                    if (page.filter != ScanFilter.ORIGINAL) {
+                        var sliderValue by remember(page.id, page.strength) {
+                            mutableFloatStateOf(page.strength.toFloat())
+                        }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Intensidad", style = MaterialTheme.typography.labelMedium)
+                            Slider(
+                                value = sliderValue,
+                                onValueChange = { sliderValue = it },
+                                valueRange = 0f..100f,
+                                steps = 19,
+                                onValueChangeFinished = {
+                                    val v = sliderValue.roundToInt()
+                                    if (v != page.strength) scope.launch {
+                                        DocumentRepository.updatePage(docId, page.copy(strength = v))
+                                    }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 12.dp)
+                            )
+                            Text(
+                                "${sliderValue.roundToInt()} %",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.width(44.dp)
+                            )
                         }
                     }
                     // Herramientas
@@ -238,7 +278,7 @@ fun DocumentScreen(
                             .padding(horizontal = 4.dp),
                         horizontalArrangement = Arrangement.SpaceEvenly
                     ) {
-                        DocTool(Icons.Default.Crop, "Recortar") { onRecrop(page.id) }
+                        DocTool(Icons.Default.Crop, "Cortar\nmanualmente") { onRecrop(page.id) }
                         DocTool(Icons.Default.RotateRight, "Rotar") {
                             scope.launch {
                                 DocumentRepository.updatePage(docId, page.copy(rotation = (page.rotation + 90) % 360))
@@ -282,7 +322,10 @@ fun DocumentScreen(
                     ) {
                         Icon(Icons.Default.Share, contentDescription = null)
                         Spacer(Modifier.width(10.dp))
-                        Text("Guardar / Compartir", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (justScanned) "Siguiente: Guardar / Compartir" else "Guardar / Compartir",
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
@@ -294,6 +337,14 @@ fun DocumentScreen(
                 .padding(padding)
         ) {
             Column(Modifier.fillMaxSize()) {
+                if (showStepHint) {
+                    StepHint(
+                        title = "Paso 2 de 3 · Revisa el resultado",
+                        text = "Cambia el filtro o su intensidad, o usa «Cortar manualmente» si el recorte no quedó bien. " +
+                            "Cuando esté listo, toca «Siguiente: Guardar / Compartir».",
+                        onClose = { showStepHint = false }
+                    )
+                }
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier
@@ -364,7 +415,11 @@ fun DocumentScreen(
     }
 
     if (showExport) {
-        ExportSheet(doc = doc, onDismiss = { showExport = false })
+        ExportSheet(
+            doc = doc,
+            stepLabel = if (justScanned) "Paso 3 de 3 · Elige formato y destino" else null,
+            onDismiss = { showExport = false }
+        )
     }
 
     if (showRename) {
@@ -410,6 +465,36 @@ fun DocumentScreen(
 }
 
 @Composable
+private fun StepHint(title: String, text: String, onClose: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        Row(Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.Top) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                Text(
+                    text,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+            IconButton(onClick = onClose) {
+                Icon(Icons.Default.Close, contentDescription = "Cerrar", tint = MaterialTheme.colorScheme.onPrimaryContainer)
+            }
+        }
+    }
+}
+
+@Composable
 private fun DocTool(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
@@ -419,7 +504,7 @@ private fun DocTool(
     TextButton(onClick = onClick, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(icon, contentDescription = label)
-            Text(label, style = MaterialTheme.typography.labelSmall)
+            Text(label, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
         }
     }
 }
